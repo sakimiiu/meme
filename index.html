@@ -85,7 +85,7 @@
   }
 
   img {
-    -webkit-touch-callout: none;
+    -webkit-touch-callout: default;
     -webkit-user-drag: none;
     user-select: none;
   }
@@ -481,6 +481,14 @@
     max-width: 100%; max-height: 100%;
     border-radius: 8px; box-shadow: 0 20px 60px rgba(0,0,0,.5);
   }
+  html.ios .lightbox img { max-height: calc(100% - 48px); }
+  .lightbox-tip {
+    position: absolute; left: 0; right: 0;
+    bottom: calc(22px + env(safe-area-inset-bottom));
+    text-align: center; color: rgba(255,255,255,.72);
+    font-size: 12.5px; letter-spacing: .02em;
+    pointer-events: none; text-shadow: 0 1px 4px rgba(0,0,0,.4);
+  }
 
   .toast {
     position: fixed; left: 50%; bottom: calc(30px + env(safe-area-inset-bottom)); z-index: 200;
@@ -773,7 +781,10 @@
 </div>
 
 <!-- ============ 灯箱 / Toast ============ -->
-<div class="lightbox" id="lightbox"><img id="lightboxImg" alt="预览"></div>
+<div class="lightbox" id="lightbox">
+  <img id="lightboxImg" alt="预览">
+  <div class="lightbox-tip" id="lightboxTip" hidden>长按图片 → 存储到照片</div>
+</div>
 <div class="toast" id="toast"></div>
 
 <div class="pwa-update" id="pwaUpdate" hidden>
@@ -787,6 +798,10 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
+
+  const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (isIOS) document.documentElement.classList.add('ios');
 
   const CFG_KEY = 'ai-img-cfg-v2';
   const HIST_KEY = 'ai-img-hist-v1';
@@ -1582,7 +1597,7 @@
 
     const dl = document.createElement('button');
     dl.className = 'icon-sm';
-    dl.title = '下载';
+    dl.title = isIOS ? '保存图片' : '下载';
     dl.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 21h16"/></svg>';
     dl.addEventListener('click', () => download(it));
 
@@ -1609,6 +1624,8 @@
   }
 
   async function download(it) {
+    if (isIOS) return saveImageOnIOS(it);
+
     const name = 'ai-' + new Date(it.ts).toISOString().replace(/[:.]/g, '-') + '.png';
     try {
       if (it.src.startsWith('data:')) {
@@ -1627,14 +1644,39 @@
     }
   }
 
+  async function saveImageOnIOS(it) {
+    const name = 'ai-' + new Date(it.ts).toISOString().replace(/[:.]/g, '-') + '.png';
+
+    // base64 图：直接转成文件，交给系统分享面板「存储图像」
+    if (it.src.startsWith('data:')) {
+      try {
+        const blob = dataUrlToBlob(it.src);
+        if (typeof File !== 'undefined' && navigator.canShare) {
+          const file = new File([blob], name, { type: blob.type || 'image/png' });
+          if (navigator.canShare({ files: [file] })) {
+            await navigator.share({ files: [file], title: '保存图片' });
+            return;
+          }
+        }
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;
+      }
+    }
+
+    // 远程 URL、分享不可用或失败：打开大图，长按走系统「存储到照片」
+    openLightbox(it.src);
+  }
+
   /* ---------------- 灯箱 ---------------- */
   function openLightbox(src) {
     $('lightboxImg').src = src;
+    $('lightboxTip').hidden = !isIOS;
     $('lightbox').classList.add('show');
   }
   function closeLightbox() {
     $('lightbox').classList.remove('show');
     $('lightboxImg').src = '';
+    $('lightboxTip').hidden = true;
   }
 
   /* ---------------- 设置页 ---------------- */
@@ -1673,6 +1715,8 @@
   });
 
   $('lightbox').addEventListener('click', closeLightbox);
+  // 长按图片保存时，松开手指不要立刻关掉大图
+  $('lightboxImg').addEventListener('click', e => e.stopPropagation());
 
   // 拖拽添加参考图
   const composer = $('composer');
