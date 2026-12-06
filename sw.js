@@ -2,7 +2,7 @@
    mii · Service Worker
    发布新版本时把 VERSION 加一，用户会看到「发现新版本」。
    ============================================================ */
-const VERSION = 'v1.0.1';
+const VERSION = 'v1.0.2';
 const CACHE = 'mii-' + VERSION;
 
 const PRECACHE = [

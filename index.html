@@ -774,8 +774,8 @@
     </section>
 
     <p class="settings-note">
-      所有配置与历史地址保存在本机浏览器（localStorage），刷新后仍然生效。
-      提示词、参考图与生成结果不会被保存。
+      配置与历史地址保存在本机浏览器；参考图和生成结果保存在 IndexedDB，下次打开会恢复。
+      生成图最多保留最近 30 张，结果区「清空」会一并删除。
     </p>
   </div>
 </div>
@@ -816,6 +816,10 @@
   const MAX_MODELS = 12;
   const MAX_FETCHED = 80;
   const MAX_PRESETS = 50;
+
+  const DB_NAME = 'mii-images';
+  const DB_VERSION = 1;
+  const MAX_SAVED_GALLERY = 30;
 
   let busy = false;
   let statusTimer = null;
@@ -895,6 +899,177 @@
       }
     } catch (e) {}
   }
+
+  /* ---------------- 图片本地保存（IndexedDB） ---------------- */
+  let dbPromise = null;
+  let persistAsked = false;
+
+  function requestPersistence() {
+    if (persistAsked) return;
+    persistAsked = true;
+    if (navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().catch(() => {});
+    }
+  }
+
+  function openImageDB() {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve, reject) => {
+      if (!('indexedDB' in window)) {
+        reject(new Error('浏览器不支持 IndexedDB'));
+        return;
+      }
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('gallery')) {
+          const store = db.createObjectStore('gallery', { keyPath: 'id' });
+          store.createIndex('ts', 'ts');
+        }
+        if (!db.objectStoreNames.contains('refs')) {
+          db.createObjectStore('refs', { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    return dbPromise;
+  }
+
+  function dbGetAll(storeName) {
+    return openImageDB().then(db => new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    }));
+  }
+
+  function dbPut(storeName, value) {
+    return openImageDB().then(db => new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).put(value);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    }));
+  }
+
+  function dbDelete(storeName, key) {
+    return openImageDB().then(db => new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    }));
+  }
+
+  function dbClear(storeName) {
+    return openImageDB().then(db => new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    }));
+  }
+
+  function restoreSavedRefs() {
+    return dbGetAll('refs').then(rows => {
+      if (!rows || !rows.length) return;
+      refImages = rows.filter(r => r && r.dataUrl).map(r => ({
+        id: r.id || ('r_' + Date.now()),
+        dataUrl: r.dataUrl,
+        mime: r.mime || 'image/png',
+        name: r.name || '参考图'
+      }));
+      renderRefs();
+    }).catch(err => console.warn('[DB] 参考图恢复失败', err));
+  }
+
+  function persistRefs() {
+    requestPersistence();
+    const snapshot = refImages.map(r => ({
+      id: r.id, dataUrl: r.dataUrl, mime: r.mime, name: r.name
+    }));
+    dbClear('refs')
+      .then(() => Promise.all(snapshot.map(r => dbPut('refs', r))))
+      .catch(err => console.warn('[DB] 参考图保存失败', err));
+  }
+
+  function restoreSavedGallery() {
+    return dbGetAll('gallery').then(rows => {
+      if (!rows || !rows.length) return;
+      rows.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+      const gallery = $('gallery');
+      rows.forEach(r => {
+        if (!r || (!r.blob && !r.src)) return;
+        gallery.appendChild(createCard({
+          src: r.blob ? URL.createObjectURL(r.blob) : r.src,
+          blob: r.blob || null,
+          model: r.model || '',
+          size: r.size || 'auto',
+          prompt: r.prompt || '',
+          revised: r.revised || '',
+          ts: r.ts || Date.now()
+        }));
+      });
+      updateChrome();
+    }).catch(err => console.warn('[DB] 图片恢复失败', err));
+  }
+
+  function persistGallery(items) {
+    requestPersistence();
+    const tasks = items.map(it => {
+      const record = {
+        id: 'g_' + it.ts + '_' + Math.random().toString(36).slice(2, 8),
+        ts: it.ts,
+        model: it.model || '',
+        size: it.size || '',
+        prompt: it.prompt || '',
+        revised: it.revised || '',
+        blob: null,
+        src: ''
+      };
+
+      if (it.blob) {
+        record.blob = it.blob;
+      } else if (it.src.startsWith('data:')) {
+        try {
+          it.blob = dataUrlToBlob(it.src);
+          record.blob = it.blob;
+        } catch (e) {
+          record.src = it.src;
+        }
+      } else {
+        record.src = it.src;
+      }
+
+      return dbPut('gallery', record).then(() => {
+        // 远程 URL 先存地址，再尝试抓成本地 Blob，避免链接过期
+        if (record.blob || !record.src) return;
+        return fetch(it.src, { mode: 'cors' })
+          .then(r => (r && r.ok ? r.blob() : null))
+          .then(blob => {
+            if (!blob) return;
+            it.blob = blob;
+            return dbPut('gallery', Object.assign({}, record, { blob, src: '' }));
+          })
+          .catch(() => {});
+      });
+    });
+
+    Promise.all(tasks)
+      .then(trimSavedGallery)
+      .catch(err => console.warn('[DB] 图片保存失败', err));
+  }
+
+  function trimSavedGallery() {
+    return dbGetAll('gallery').then(rows => {
+      rows.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+      return Promise.all(rows.slice(MAX_SAVED_GALLERY).map(r => dbDelete('gallery', r.id)));
+    }).catch(() => {});
+  }
+
 
   function cleanBase(v) {
     let s = String(v || '')
@@ -1294,18 +1469,25 @@
     for (const f of slice) {
       try {
         const r = await fileToRef(f);
-        refImages.push({ id: 'r' + (++refSeq), dataUrl: r.dataUrl, mime: r.mime, name: f.name });
+        refImages.push({
+          id: 'r_' + Date.now() + '_' + (++refSeq),
+          dataUrl: r.dataUrl,
+          mime: r.mime,
+          name: f.name
+        });
       } catch (e) {
         failed++;
       }
     }
-    if (failed) toast(`${failed} 张图片读取失败`, 'err');
+      if (failed) toast(`${failed} 张图片读取失败`, 'err');
     renderRefs();
+    persistRefs();
   }
 
   function removeRef(id) {
     refImages = refImages.filter(r => r.id !== id);
     renderRefs();
+    persistRefs();
   }
 
   function renderRefs() {
@@ -1553,6 +1735,7 @@
       if (!items.length) throw new Error('返回数据中没有 url / b64_json 字段');
 
       addItems(items);
+      persistGallery(items);
       setStatus('');
       toast(`已生成 ${items.length} 张`);
     } catch (err) {
@@ -1628,6 +1811,12 @@
 
     const name = 'ai-' + new Date(it.ts).toISOString().replace(/[:.]/g, '-') + '.png';
     try {
+      if (it.blob) {
+        const url = URL.createObjectURL(it.blob);
+        triggerDownload(url, name);
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        return;
+      }
       if (it.src.startsWith('data:')) {
         triggerDownload(it.src, name);
         return;
@@ -1635,6 +1824,7 @@
       const r = await fetch(it.src, { mode: 'cors' });
       if (!r.ok) throw new Error();
       const blob = await r.blob();
+      it.blob = blob;
       const url = URL.createObjectURL(blob);
       triggerDownload(url, name);
       setTimeout(() => URL.revokeObjectURL(url), 10000);
@@ -1647,16 +1837,18 @@
   async function saveImageOnIOS(it) {
     const name = 'ai-' + new Date(it.ts).toISOString().replace(/[:.]/g, '-') + '.png';
 
-    // base64 图：直接转成文件，交给系统分享面板「存储图像」
-    if (it.src.startsWith('data:')) {
+    let blob = it.blob || null;
+    if (!blob && it.src.startsWith('data:')) {
+      try { blob = dataUrlToBlob(it.src); } catch (e) {}
+    }
+
+    // 有本地数据：交给系统分享面板「存储图像」
+    if (blob && typeof File !== 'undefined' && navigator.canShare) {
       try {
-        const blob = dataUrlToBlob(it.src);
-        if (typeof File !== 'undefined' && navigator.canShare) {
-          const file = new File([blob], name, { type: blob.type || 'image/png' });
-          if (navigator.canShare({ files: [file] })) {
-            await navigator.share({ files: [file], title: '保存图片' });
-            return;
-          }
+        const file = new File([blob], name, { type: blob.type || 'image/png' });
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: '保存图片' });
+          return;
         }
       } catch (e) {
         if (e && e.name === 'AbortError') return;
@@ -1709,9 +1901,10 @@
   });
 
   $('clearBtn').addEventListener('click', () => {
-    if (!confirm('清空所有图片？')) return;
+    if (!confirm('清空所有图片？本地保存的也会删除')) return;
     $('gallery').innerHTML = '';
     updateChrome();
+    dbClear('gallery').catch(err => console.warn('[DB] 清空失败', err));
   });
 
   $('lightbox').addEventListener('click', closeLightbox);
@@ -1807,6 +2000,8 @@
 
   renderRefs();
   updateChrome();
+  restoreSavedRefs();
+  restoreSavedGallery();
 
   /* ---------------- PWA ---------------- */
   let deferredPrompt = null;
